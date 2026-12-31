@@ -125,6 +125,11 @@ fun EditorScreen(
     var showExitDialog by remember { mutableStateOf(false) }
     var pendingBlockDeleteId by remember { mutableStateOf<String?>(null) }
     var showDeleteNoteDialog by remember { mutableStateOf(false) }
+    // 属性折叠区：新建时默认展开；打开已有备忘录（查看/编辑）时默认收起。
+    var detailsExpanded by remember { mutableStateOf(true) }
+    LaunchedEffect(state.loading) {
+        if (!state.loading) detailsExpanded = state.isDraft
+    }
 
     val pickImages = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(),
@@ -273,66 +278,91 @@ fun EditorScreen(
             )
 
             Spacer(Modifier.height(12.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("紧急程度", style = MaterialTheme.typography.titleSmall)
-                Spacer(Modifier.width(12.dp))
-                StarRow(
-                    stars = state.stars,
-                    interactive = true,
-                    onStarClick = { vm.setStars(it) },
-                    starSize = 30,
-                )
-                Spacer(Modifier.weight(1f))
-                if (state.stars > 0) {
-                    TextButton(onClick = { vm.clearStars() }) { Text("清除") }
-                }
-            }
-
-            Spacer(Modifier.height(8.dp))
-            Text("状态", style = MaterialTheme.typography.titleSmall)
             Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                    .clickable { detailsExpanded = !detailsExpanded }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                NoteStatus.entries.forEach { status ->
-                    FilterChip(
-                        selected = state.status == status,
-                        onClick = { vm.setStatus(status) },
-                        label = { Text(status.label) },
-                    )
-                }
+                Text(
+                    text = "属性与截止时间",
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f),
+                )
+                Icon(
+                    imageVector = if (detailsExpanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                    contentDescription = if (detailsExpanded) "收起属性" else "展开属性",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
 
-            Spacer(Modifier.height(8.dp))
-            Text("截止时间（deadline）", style = MaterialTheme.typography.titleSmall)
-            DeadlineRows(
-                deadline = state.deadline,
-                onPickDate = {
-                    showDatePicker(context, state.deadline.deadlineDate) { epochDay ->
-                        vm.setDeadlineDate(epochDay)
+            if (detailsExpanded) {
+                Column(modifier = Modifier.padding(top = 8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("紧急程度", style = MaterialTheme.typography.titleSmall)
+                        Spacer(Modifier.width(12.dp))
+                        StarRow(
+                            stars = state.stars,
+                            interactive = true,
+                            onStarClick = { vm.setStars(it) },
+                            starSize = 30,
+                        )
+                        Spacer(Modifier.weight(1f))
+                        if (state.stars > 0) {
+                            TextButton(onClick = { vm.clearStars() }) { Text("清除") }
+                        }
                     }
-                },
-                onPickTime = {
-                    showTimePicker(context, state.deadline.deadlineTime) { minuteOfDay ->
-                        vm.setDeadlineTime(minuteOfDay)
-                    }
-                },
-                onClearDate = { vm.clearDeadlineDate() },
-                onClearTime = { vm.clearDeadlineTime() },
-            )
 
-            if (state.createdAt != null) {
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = "创建时间：${LocalClock.formatSeconds(state.createdAt)}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    text = "最后修改时间：${LocalClock.formatSeconds(state.updatedAt ?: state.createdAt)}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                    Spacer(Modifier.height(8.dp))
+                    Text("状态", style = MaterialTheme.typography.titleSmall)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        NoteStatus.entries.forEach { status ->
+                            FilterChip(
+                                selected = state.status == status,
+                                onClick = { vm.setStatus(status) },
+                                label = { Text(status.label) },
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    Text("截止时间（deadline）", style = MaterialTheme.typography.titleSmall)
+                    DeadlineRows(
+                        deadline = state.deadline,
+                        onPickDate = {
+                            showDatePicker(context, state.deadline.deadlineDate) { epochDay ->
+                                vm.setDeadlineDate(epochDay)
+                            }
+                        },
+                        onPickTime = {
+                            showTimePicker(context, state.deadline.deadlineTime) { minuteOfDay ->
+                                vm.setDeadlineTime(minuteOfDay)
+                            }
+                        },
+                        onClearDate = { vm.clearDeadlineDate() },
+                        onClearTime = { vm.clearDeadlineTime() },
+                    )
+
+                    if (state.createdAt != null) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "创建时间：${LocalClock.formatSeconds(state.createdAt)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = "最后修改时间：${LocalClock.formatSeconds(state.updatedAt ?: state.createdAt)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
             }
 
             Spacer(Modifier.height(16.dp))
