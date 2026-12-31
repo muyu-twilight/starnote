@@ -8,6 +8,7 @@ build/
 **/build/
 captures/
 *.apk
+!/StarNote-1.0.apk
 *.aab
 *.ap_
 *.dex
