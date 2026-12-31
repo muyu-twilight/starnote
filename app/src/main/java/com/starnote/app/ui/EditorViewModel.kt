@@ -45,6 +45,8 @@ data class EditorUiState(
     val isDraft: Boolean = true,
     val importing: Int = 0,
     val focusRequest: FocusRequest? = null,
+    /** 正式条目是否存在尚未保存的修改（草稿模式下由 isDraft 表示未保存状态）。 */
+    val dirty: Boolean = false,
 )
 
 class EditorViewModel(
@@ -60,6 +62,7 @@ class EditorViewModel(
 
     private val saveMutex = Mutex()
     private var closed = false
+    private var contentRevision = 0L
 
     /** 当前焦点所在的内容块（不持久化）。 */
     var focusedBlockId: String? = null
@@ -105,8 +108,9 @@ class EditorViewModel(
 
     /**
      * 所有“实际修改”的统一入口：
+     * - 未保存状态视为草稿：新建草稿（isDraft=true）每次实际改动自动落库为草稿；
+     * - 正式条目（isDraft=false）的修改只保留在内存并标记 dirty，直到点击“保存”才写入数据库；
      * - 新建页首次产生可保存内容时记录创建时间与最后修改时间（同一时刻），生成 noteId 并持久化草稿；
-     * - 之后 updateTime=true 的操作刷新最后修改时间；
      * - 仅增加临时空文本块等不算实际修改的操作传入 updateTime=false。
      */
     private fun edit(updateTime: Boolean = true, transform: (EditorUiState) -> EditorUiState) {
@@ -114,20 +118,31 @@ class EditorViewModel(
         val current = state
         var next = transform(current)
         val wasPersisted = current.createdAt != null
-        if (!wasPersisted && !hasPersistableContent(next)) {
+        val persistable = hasPersistableContent(next)
+        if (!wasPersisted && !persistable) {
             // 仍可能只是临时结构（空文本块/纯空白），保留在内存，不建记录。
-            state = next
+            state = next.copy(dirty = current.dirty)
             return
         }
         val now = LocalClock.nowSeconds()
         val newId = current.noteId ?: UUID.randomUUID().toString()
+        val changed = updateTime || (!wasPersisted && persistable)
         next = next.copy(
             noteId = newId,
             createdAt = current.createdAt ?: now,
-            updatedAt = if (!wasPersisted) now else if (updateTime) now else current.updatedAt ?: now,
+            updatedAt = when {
+                !wasPersisted -> now
+                updateTime && next.isDraft -> now
+                else -> current.updatedAt ?: now
+            },
+            dirty = current.dirty || changed,
         )
         state = next
-        schedulePersist()
+        if (changed) contentRevision += 1
+        // 只有草稿自动落库；正式条目等待“保存”按钮。
+        if (next.isDraft && changed && next.noteId != null && next.createdAt != null) {
+            schedulePersist()
+        }
     }
 
     private fun schedulePersist() {
@@ -135,6 +150,7 @@ class EditorViewModel(
             saveMutex.withLock {
                 if (closed) return@withLock
                 val s = state
+                if (!s.isDraft || s.noteId == null || s.createdAt == null) return@withLock
                 persistSnapshotLocked(s, formalize = false)
             }
         }
@@ -159,38 +175,124 @@ class EditorViewModel(
         )
     }
 
-    // ---------- 退出、删除 ----------
+    // ---------- 保存、退出、删除 ----------
 
-    /** 离开编辑页：清理空白文本块；新建草稿若仍为初始状态则丢弃；否则保存/正式化。 */
-    fun finishEditing(onDone: () -> Unit) {
+    /** 是否处于“未保存的草稿”状态：新建草稿或正式条目有未保存修改。 */
+    fun hasPendingChanges(): Boolean {
+        val s = state
+        if (s.loading) return false
+        if (s.noteId == null || s.createdAt == null) return false
+        return s.dirty || s.isDraft
+    }
+
+    /** 保存按钮是否可用。 */
+    fun canSave(): Boolean {
+        val s = state
+        if (s.loading || s.importing > 0) return false
+        if (s.noteId == null || s.createdAt == null) return false
+        return s.dirty || s.isDraft
+    }
+
+    fun saveChanges() = saveChangesInternal(null)
+
+    fun saveChangesAndExit(onExit: () -> Unit) = saveChangesInternal(onExit)
+
+    /**
+     * 点击“保存”：把当前编辑一次性写入正式条目（新草稿在此正式化），并更新最后修改时间。
+     * 保存过程中若用户继续编辑，则保留这些新修改并继续保持未保存状态。
+     */
+    private fun saveChangesInternal(onExit: (() -> Unit)?) {
         viewModelScope.launch {
+            var shouldExit = false
             saveMutex.withLock {
                 if (closed) return@withLock
                 val before = state
-                val cleanedBlocks = before.blocks.filterNot { isBlankTextBlock(it) }
-                val s = if (cleanedBlocks.size != before.blocks.size) {
-                    before.copy(blocks = cleanedBlocks).also { state = it }
-                } else {
-                    before
+                if (before.loading) {
+                    if (onExit != null) {
+                        closed = true
+                        shouldExit = true
+                    }
+                    return@withLock
                 }
-                if (s.noteId == null || s.createdAt == null) {
-                    // 没有任何持久化记录（例如只添加过临时空文本块）。
-                    closed = true
-                } else if (s.isDraft && isInitialDraft(s.title, s.stars, s.status, s.deadline, s.blocks)) {
-                    repo.deleteNoteCompletely(s.noteId)
-                    closed = true
+                val isEmptyDraft = before.isDraft && isInitialDraft(
+                    before.title, before.stars, before.status, before.deadline, before.blocks,
+                )
+                if (before.noteId != null && before.createdAt != null && isEmptyDraft) {
+                    // 曾输入后全部清空到初始状态的新建草稿：按规则丢弃，不产生空记录。
+                    repo.deleteNoteCompletely(before.noteId)
+                    for (image in before.images.values) {
+                        if (repo.getImage(image.id) == null) repo.discardImportedImage(image)
+                    }
+                    state = EditorUiState(loading = false)
+                    _messages.tryEmit("空白内容未保存")
+                } else if (before.noteId == null || before.createdAt == null) {
+                    if (onExit == null) _messages.tryEmit("没有可保存的内容")
+                } else if (!before.dirty && !before.isDraft) {
+                    if (onExit == null) _messages.tryEmit("没有需要保存的更改")
                 } else {
-                    persistSnapshotLocked(s, formalize = s.isDraft)
+                    val revBefore = contentRevision
+                    val now = LocalClock.nowSeconds()
+                    val cleanedBlocks = before.blocks.filterNot { isBlankTextBlock(it) }
+                    val toSave = before.copy(blocks = cleanedBlocks, updatedAt = now)
+                    persistSnapshotLocked(toSave, formalize = before.isDraft)
+                    val editedDuringSave = contentRevision != revBefore
+                    val latest = state
+                    state = if (!editedDuringSave) {
+                        latest.copy(
+                            blocks = latest.blocks.filterNot { isBlankTextBlock(it) },
+                            updatedAt = now,
+                            isDraft = false,
+                            dirty = false,
+                        )
+                    } else {
+                        // 保存期间还有更新的编辑：本次已保存旧快照，新编辑仍保持未保存。
+                        latest.copy(updatedAt = now, isDraft = false, dirty = true)
+                    }
+                    _messages.tryEmit("已保存")
+                }
+                if (onExit != null) {
                     closed = true
+                    shouldExit = true
                 }
             }
-            withContext(Dispatchers.Main) { onDone() }
+            if (shouldExit && onExit != null) {
+                withContext(Dispatchers.Main) { onExit() }
+            }
         }
     }
 
-    /** 已有正式条目的详情页删除：先冲刷最新编辑，再移入回收站；不更新最后修改时间。 */
+    /**
+     * 返回时选择“不保存”：
+     * - 新建草稿彻底丢弃（含图片）；
+     * - 正式条目丢弃内存中的未保存修改，并清理本次新导入但尚未入库的图片文件。
+     */
+    fun discardAndExit(onExit: () -> Unit) {
+        viewModelScope.launch {
+            var shouldExit = false
+            saveMutex.withLock {
+                if (closed) return@withLock
+                val s = state
+                if (s.isDraft && s.noteId != null && s.createdAt != null) {
+                    repo.deleteNoteCompletely(s.noteId)
+                }
+                for (image in s.images.values) {
+                    if (repo.getImage(image.id) == null) {
+                        repo.discardImportedImage(image)
+                    }
+                }
+                closed = true
+                shouldExit = true
+            }
+            if (shouldExit) {
+                withContext(Dispatchers.Main) { onExit() }
+            }
+        }
+    }
+
+    /** 详情页“删除备忘录”：移入回收站（未保存修改不写入，随页面一起丢弃）；回收站中保留已保存的图片。 */
     fun moveCurrentToTrash(onDone: () -> Unit) {
         viewModelScope.launch {
+            var shouldExit = false
             saveMutex.withLock {
                 if (closed) return@withLock
                 val s = state
@@ -198,16 +300,21 @@ class EditorViewModel(
                     if (s.isDraft) {
                         repo.deleteNoteCompletely(s.noteId)
                     } else {
-                        // 清理临时空文本块并保存最新内容后再移入回收站。
-                        val cleaned = s.blocks.filterNot { isBlankTextBlock(it) }
-                        val cleanState = if (cleaned.size != s.blocks.size) s.copy(blocks = cleaned) else s
-                        persistSnapshotLocked(cleanState, formalize = false)
                         repo.moveToTrash(s.noteId)
                     }
                 }
+                // 清理本次新导入但尚未入库的图片文件。
+                for (image in s.images.values) {
+                    if (repo.getImage(image.id) == null) {
+                        repo.discardImportedImage(image)
+                    }
+                }
                 closed = true
+                shouldExit = true
             }
-            withContext(Dispatchers.Main) { onDone() }
+            if (shouldExit) {
+                withContext(Dispatchers.Main) { onDone() }
+            }
         }
     }
 
@@ -285,6 +392,9 @@ class EditorViewModel(
         cursorByBlock[blockId] = offset
     }
 
+    /** 新建块时预设的光标位置（仅内存）；没有预设时返回 null，由界面放在文本末尾。 */
+    fun cursorPosition(blockId: String): Int? = cursorByBlock[blockId]
+
     fun consumeFocusRequest(token: Long) {
         if (state.focusRequest?.token == token) {
             state = state.copy(focusRequest = null)
@@ -321,21 +431,34 @@ class EditorViewModel(
         }
     }
 
-    /** 待办项内回车：在当前待办之后新增下一条空白待办并聚焦。 */
-    fun addTodoAfter(blockId: String) {
+    /**
+     * 待办项内回车：以光标为界拆分，光标后的内容成为下一条新的待办项并聚焦（光标位于新待办开头）。
+     * 若光标在末尾，则新待办为空。
+     */
+    fun splitTodoAt(blockId: String, offset: Int) {
+        val block = state.blocks.firstOrNull { it.id == blockId } ?: return
+        if (block.type != BlockType.TODO.name) return
+        val off = offset.coerceIn(0, block.text.length)
+        splitTodoWithText(blockId, block.text.substring(0, off), block.text.substring(off))
+    }
+
+    /** 待办项内回车（由输入法直接带入换行文本时使用）：显式提供换行前后文本。 */
+    fun splitTodoWithText(blockId: String, before: String, after: String) {
         val s = state
         val index = s.blocks.indexOfFirst { it.id == blockId }
+        if (index < 0 || s.blocks[index].type != BlockType.TODO.name) return
+        val old = s.blocks[index]
         val newId = UUID.randomUUID().toString()
         val updated = s.blocks.toMutableList()
-        val insertAt = if (index >= 0) index + 1 else updated.size
+        updated[index] = old.copy(text = before)
         updated.add(
-            insertAt,
+            index + 1,
             BlockEntity(
                 id = newId,
                 noteId = s.noteId ?: "",
                 type = BlockType.TODO.name,
                 position = 0,
-                text = "",
+                text = after,
                 checked = false,
             )
         )
@@ -407,6 +530,24 @@ class EditorViewModel(
         cursorByBlock.remove(blockId)
     }
 
+    /**
+     * 调整待办项块在正文中的顺序：与相邻内容块交换位置（上移 delta=-1，下移 delta=+1）。
+     * 属于正文实际修改，会刷新最后修改时间 / 标记未保存。
+     */
+    fun moveTodoBlock(blockId: String, delta: Int) {
+        if (delta == 0) return
+        val s = state
+        val index = s.blocks.indexOfFirst { it.id == blockId }
+        if (index < 0) return
+        if (s.blocks[index].type != BlockType.TODO.name) return
+        val target = index + delta
+        if (target !in s.blocks.indices) return
+        val updated = s.blocks.toMutableList()
+        val moved = updated.removeAt(index)
+        updated.add(target, moved)
+        edit(updateTime = true) { it.copy(blocks = updated) }
+    }
+
     /** 记录点击相册/拍照时的光标位置，供异步返回后插入图片。 */
     fun captureInsertAnchor(): InsertAnchor? {
         val s = state
@@ -459,6 +600,9 @@ class EditorViewModel(
                         edit(updateTime = true) { s ->
                             insertImagesIntoState(s, listOf(image to blockId), anchorForThis)
                         }
+                        // 插入图片后把逻辑插入点移到这张图片之后：
+                        // 紧接着用工具栏添加文本/待办/图片时，会排在图片之后，而不是仍插在图片前面。
+                        focusedBlockId = blockId
                         previousImageBlockId = blockId
                     } else {
                         failed += 1

@@ -14,15 +14,9 @@ import java.time.LocalDateTime
  *
  * [reversed] 表示“相对该排序方式默认方向的反向”：
  * - 紧急程度默认高星在前；反向后低星在前
- * - deadline 默认早到期在前；反向后晚到期在前（仅时间组在最前、无 deadline 组在最后不变）
+ * - deadline 默认按内部有效到期时刻由早到晚；反向后由晚到早（无 deadline 永远在最后）
  * - 创建/最后修改时间默认新在前；反向后旧在前
  */
-
-private fun deadlineGroup(note: NoteEntity): Int = when (note.deadlineFields().kind()) {
-    DeadlineKind.TIME_ONLY -> 0
-    DeadlineKind.DATE_ONLY, DeadlineKind.DATE_TIME -> 1
-    DeadlineKind.NONE -> 2
-}
 
 private fun effectiveOrMax(note: NoteEntity): LocalDateTime =
     note.deadlineFields().effectiveDeadline() ?: LocalDateTime.MAX
@@ -47,18 +41,21 @@ fun sortNotes(
         }
 
         SortMode.DEADLINE -> Comparator { a, b ->
-            val ga = deadlineGroup(a)
-            val gb = deadlineGroup(b)
-            if (ga != gb) return@Comparator ga.compareTo(gb)
-
-            if (ga != 2) {
-                // 仅时间组 / 带日期组：按有效到期时刻，主方向可反转。
-                val ea = effectiveOrMax(a)
-                val eb = effectiveOrMax(b)
-                val c = if (reversed) eb.compareTo(ea) else ea.compareTo(eb)
-                if (c != 0) return@Comparator c
+            // 自 v1.4 起：所有有 deadline 的条目统一按内部有效到期时刻（绝对本地时间）排序。
+            // 仅日期按当天 23:59:59（即 23:59）参与比较；仅时间按保存时解析出的固定本地日期与时分。
+            // 无 deadline 的条目始终排在最后；主方向只反转到期时刻。
+            val ea = a.deadlineFields().effectiveDeadline()
+            val eb = b.deadlineFields().effectiveDeadline()
+            if (ea == null && eb == null) {
+                val stars = b.stars.compareTo(a.stars)
+                if (stars != 0) return@Comparator stars
+                return@Comparator a.customOrder.compareTo(b.customOrder)
             }
-            // 第三组固定按紧急程度高→低；组内并列也按此固定方向，再按自定义顺序。
+            if (ea == null) return@Comparator 1
+            if (eb == null) return@Comparator -1
+            val c = if (reversed) eb.compareTo(ea) else ea.compareTo(eb)
+            if (c != 0) return@Comparator c
+            // 同一到期时刻按紧急程度高→低（固定），再按自定义顺序。
             val stars = b.stars.compareTo(a.stars)
             if (stars != 0) return@Comparator stars
             a.customOrder.compareTo(b.customOrder)

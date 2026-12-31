@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -51,6 +52,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.starnote.app.data.NoteEntity
 import com.starnote.app.domain.isOverdue
 import com.starnote.app.domain.searchIsActive
 import com.starnote.app.domain.sortDirectionArrow
@@ -78,6 +80,7 @@ fun HomeScreen(
     val listState = rememberLazyListState()
     var draggingId by remember { mutableStateOf<String?>(null) }
     var dragOffset by remember { mutableFloatStateOf(0f) }
+    var pendingDeleteNote by remember { mutableStateOf<NoteEntity?>(null) }
 
     Scaffold(
         topBar = {
@@ -245,7 +248,7 @@ fun HomeScreen(
                             note = note,
                             overdue = overdue,
                             onClick = { onOpenNote(note.id) },
-                            onDelete = { vm.moveToTrash(note.id) },
+                            onDelete = { pendingDeleteNote = note },
                             modifier = Modifier
                                 .zIndex(if (isDragging) 1f else 0f)
                                 .graphicsLayer {
@@ -311,6 +314,26 @@ fun HomeScreen(
                 }
             }
         }
+    }
+
+    val noteToDelete = pendingDeleteNote
+    if (noteToDelete != null) {
+        AlertDialog(
+            onDismissRequest = { pendingDeleteNote = null },
+            title = { Text("移入回收站？") },
+            text = { Text("确定删除这条备忘录吗？删除后可在回收站恢复。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingDeleteNote = null
+                        vm.moveToTrash(noteToDelete.id)
+                    },
+                ) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteNote = null }) { Text("取消") }
+            },
+        )
     }
 }
 

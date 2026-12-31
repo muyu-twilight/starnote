@@ -39,6 +39,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -119,6 +122,9 @@ fun EditorScreen(
     var viewerImage by remember { mutableStateOf<ImageEntity?>(null) }
     var pendingAnchor by remember { mutableStateOf<InsertAnchor?>(null) }
     var cameraTempFile by remember { mutableStateOf<File?>(null) }
+    var showExitDialog by remember { mutableStateOf(false) }
+    var pendingBlockDeleteId by remember { mutableStateOf<String?>(null) }
+    var showDeleteNoteDialog by remember { mutableStateOf(false) }
 
     val pickImages = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(),
@@ -146,9 +152,14 @@ fun EditorScreen(
         pendingAnchor = null
     }
 
-    BackHandler(enabled = true) {
-        vm.finishEditing(onExit)
+    val attemptExit: () -> Unit = {
+        if (vm.hasPendingChanges()) {
+            showExitDialog = true
+        } else {
+            vm.discardAndExit(onExit)
+        }
     }
+    BackHandler(enabled = true) { attemptExit() }
 
     LaunchedEffect(Unit) {
         vm.messages.collect { message ->
@@ -194,10 +205,26 @@ fun EditorScreen(
         modifier = Modifier.fillMaxSize(),
         topBar = {
             TopAppBar(
-                title = { Text(if (state.isDraft) "新建备忘录" else "编辑备忘录") },
+                title = {
+                    Text(
+                        when {
+                            state.isDraft -> "新建备忘录"
+                            state.dirty -> "编辑备忘录 *"
+                            else -> "编辑备忘录"
+                        }
+                    )
+                },
                 navigationIcon = {
-                    IconButton(onClick = { vm.finishEditing(onExit) }) {
+                    IconButton(onClick = attemptExit) {
                         Icon(Icons.Filled.ArrowBack, contentDescription = "返回")
+                    }
+                },
+                actions = {
+                    TextButton(
+                        onClick = { vm.saveChanges() },
+                        enabled = vm.canSave(),
+                    ) {
+                        Text("保存")
                     }
                 },
             )
@@ -323,25 +350,31 @@ fun EditorScreen(
                 )
             }
 
-            state.blocks.forEach { block ->
+            state.blocks.forEachIndexed { index, block ->
                 key(block.id) {
                     when (block.type) {
                         BlockType.TEXT.name -> TextBlockItem(
                             block = block,
                             vm = vm,
                             focusRequester = focusers.getOrPut(block.id) { FocusRequester() },
+                            onRequestDelete = { pendingBlockDeleteId = block.id },
                         )
                         BlockType.TODO.name -> TodoBlockItem(
                             block = block,
                             vm = vm,
                             focusRequester = focusers.getOrPut(block.id) { FocusRequester() },
+                            canMoveUp = index > 0,
+                            canMoveDown = index < state.blocks.lastIndex,
+                            onMoveUp = { vm.moveTodoBlock(block.id, -1) },
+                            onMoveDown = { vm.moveTodoBlock(block.id, 1) },
+                            onRequestDelete = { pendingBlockDeleteId = block.id },
                         )
                         BlockType.IMAGE.name -> ImageBlockItem(
                             block = block,
                             image = block.imageId?.let { state.images[it] },
                             repo = repo,
                             onOpen = { image -> viewerImage = image },
-                            onDelete = { vm.deleteBlock(block.id) },
+                            onDelete = { pendingBlockDeleteId = block.id },
                         )
                     }
                 }
@@ -352,7 +385,7 @@ fun EditorScreen(
                 HorizontalDivider()
                 Spacer(Modifier.height(8.dp))
                 TextButton(
-                    onClick = { vm.moveCurrentToTrash(onExit) },
+                    onClick = { showDeleteNoteDialog = true },
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
                 ) {
                     Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(20.dp))
@@ -366,6 +399,78 @@ fun EditorScreen(
                 )
             }
         }
+    }
+
+    if (showExitDialog) {
+        AlertDialog(
+            onDismissRequest = { showExitDialog = false },
+            title = { Text("有未保存的更改") },
+            text = { Text("返回前是否保存更改？选择“不保存”将丢弃本次修改。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showExitDialog = false
+                        vm.saveChangesAndExit(onExit)
+                    },
+                ) { Text("保存") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(
+                        onClick = {
+                            showExitDialog = false
+                            vm.discardAndExit(onExit)
+                        },
+                    ) { Text("不保存") }
+                    TextButton(onClick = { showExitDialog = false }) { Text("取消") }
+                }
+            },
+        )
+    }
+
+    val blockToDelete = pendingBlockDeleteId?.let { id -> state.blocks.firstOrNull { it.id == id } }
+    if (blockToDelete != null) {
+        val message = when (blockToDelete.type) {
+            BlockType.TEXT.name -> "确定删除这个文本块吗？"
+            BlockType.TODO.name -> "确定删除这个待办项吗？"
+            BlockType.IMAGE.name -> "确定删除这张图片吗？对应的应用内副本与缩略图将被清理。"
+            else -> "确定删除这个内容块吗？"
+        }
+        AlertDialog(
+            onDismissRequest = { pendingBlockDeleteId = null },
+            title = { Text("删除内容块") },
+            text = { Text(message) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingBlockDeleteId = null
+                        vm.deleteBlock(blockToDelete.id)
+                    },
+                ) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingBlockDeleteId = null }) { Text("取消") }
+            },
+        )
+    }
+
+    if (showDeleteNoteDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteNoteDialog = false },
+            title = { Text("移入回收站？") },
+            text = { Text("确定删除这条备忘录吗？删除后可在回收站恢复。未保存的修改将被丢弃。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDeleteNoteDialog = false
+                        vm.moveCurrentToTrash(onExit)
+                    },
+                ) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteNoteDialog = false }) { Text("取消") }
+            },
+        )
     }
 
     val imageToView = viewerImage
@@ -453,9 +558,13 @@ private fun TextBlockItem(
     block: BlockEntity,
     vm: EditorViewModel,
     focusRequester: FocusRequester,
+    onRequestDelete: () -> Unit,
 ) {
+    val initialCursor = remember(block.id) {
+        (vm.cursorPosition(block.id) ?: block.text.length).coerceIn(0, block.text.length)
+    }
     var value by remember(block.id) {
-        mutableStateOf(TextFieldValue(block.text, TextRange(block.text.length)))
+        mutableStateOf(TextFieldValue(block.text, TextRange(initialCursor)))
     }
     LaunchedEffect(block.text) {
         if (value.text != block.text) {
@@ -492,7 +601,7 @@ private fun TextBlockItem(
                 }
             },
         )
-        IconButton(onClick = { vm.deleteBlock(block.id) }) {
+        IconButton(onClick = onRequestDelete) {
             Icon(Icons.Filled.Delete, contentDescription = "删除文本块")
         }
     }
@@ -503,9 +612,17 @@ private fun TodoBlockItem(
     block: BlockEntity,
     vm: EditorViewModel,
     focusRequester: FocusRequester,
+    canMoveUp: Boolean,
+    canMoveDown: Boolean,
+    onMoveUp: () -> Unit,
+    onMoveDown: () -> Unit,
+    onRequestDelete: () -> Unit,
 ) {
+    val initialCursor = remember(block.id) {
+        (vm.cursorPosition(block.id) ?: block.text.length).coerceIn(0, block.text.length)
+    }
     var value by remember(block.id) {
-        mutableStateOf(TextFieldValue(block.text, TextRange(block.text.length)))
+        mutableStateOf(TextFieldValue(block.text, TextRange(initialCursor)))
     }
     LaunchedEffect(block.text) {
         if (value.text != block.text) {
@@ -523,10 +640,16 @@ private fun TodoBlockItem(
         BasicTextField(
             value = value,
             onValueChange = { new ->
-                if (new.text.contains('\n')) {
-                    val before = new.text.substringBefore('\n')
-                    if (before != block.text) vm.updateBlockText(block.id, before)
-                    vm.addTodoAfter(block.id)
+                val newlineIndex = new.text.indexOf('\n')
+                if (newlineIndex >= 0) {
+                    // 回车位置后的内容成为下一条待办；若输入法带入了多个字符也按换行拆分。
+                    val before = new.text.substring(0, newlineIndex)
+                    value = TextFieldValue(before, TextRange(before.length))
+                    vm.splitTodoWithText(
+                        blockId = block.id,
+                        before = before,
+                        after = new.text.substring(newlineIndex + 1),
+                    )
                 } else {
                     value = new
                     vm.onCursorChanged(block.id, new.selection.start)
@@ -535,7 +658,11 @@ private fun TodoBlockItem(
             },
             singleLine = true,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-            keyboardActions = KeyboardActions(onNext = { vm.addTodoAfter(block.id) }),
+            keyboardActions = KeyboardActions(
+                onNext = {
+                    vm.splitTodoAt(block.id, value.selection.start.coerceIn(0, value.text.length))
+                }
+            ),
             modifier = Modifier
                 .weight(1f)
                 .focusRequester(focusRequester)
@@ -544,7 +671,7 @@ private fun TodoBlockItem(
                     if ((event.key == Key.Enter || event.key == Key.NumPadEnter) &&
                         event.type == KeyEventType.KeyDown
                     ) {
-                        vm.addTodoAfter(block.id)
+                        vm.splitTodoAt(block.id, value.selection.start.coerceIn(0, value.text.length))
                         true
                     } else {
                         false
@@ -565,9 +692,34 @@ private fun TodoBlockItem(
                 }
             },
         )
-        IconButton(onClick = { vm.deleteBlock(block.id) }) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            TodoMoveButton(up = true, enabled = canMoveUp, onClick = onMoveUp)
+            TodoMoveButton(up = false, enabled = canMoveDown, onClick = onMoveDown)
+        }
+        IconButton(onClick = onRequestDelete) {
             Icon(Icons.Filled.Close, contentDescription = "删除待办项")
         }
+    }
+}
+
+@Composable
+private fun TodoMoveButton(up: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    val tint = if (enabled) {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f)
+    }
+    Box(
+        modifier = Modifier
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(4.dp),
+    ) {
+        Icon(
+            imageVector = if (up) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+            contentDescription = if (up) "上移待办项" else "下移待办项",
+            tint = tint,
+            modifier = Modifier.size(24.dp),
+        )
     }
 }
 

@@ -102,25 +102,25 @@ class NoteRulesTest {
     // ---------- deadline ----------
 
     @Test
-    fun deadline_timeOnlyGroupAlwaysFirst_andNoDeadlineAlwaysLast() {
+    fun deadline_sortedByAbsoluteEffectiveTime_noDeadlineAlwaysLast() {
         val timeOnly = note(
             "timeOnly",
             deadlineTime = 10 * 60,
-            deadlineResolvedDate = day(2027, 1, 3), // 实际到期最晚，仍排最前
+            deadlineResolvedDate = day(2027, 1, 3), // 实际到期最晚，按绝对时间排最后（无 deadline 之前）
         )
         val dateOnly = note("dateOnly", deadlineDate = day(2026, 12, 31))
         val dateTime = note("dateTime", deadlineDate = day(2027, 1, 1), deadlineTime = 9 * 60)
         val none = note("none", stars = 5)
 
         val ascending = sortNotes(listOf(timeOnly, dateOnly, dateTime, none), SortMode.DEADLINE, reversed = false)
-        assertEquals(listOf("timeOnly", "dateOnly", "dateTime", "none"), ids(ascending))
+        assertEquals(listOf("dateOnly", "dateTime", "timeOnly", "none"), ids(ascending))
 
         val descending = sortNotes(listOf(timeOnly, dateOnly, dateTime, none), SortMode.DEADLINE, reversed = true)
         assertEquals(listOf("timeOnly", "dateTime", "dateOnly", "none"), ids(descending))
     }
 
     @Test
-    fun deadline_reverseWithinGroups_tiesUseUrgencyFixedAndCustomOrder() {
+    fun deadline_reverseOnlyReversesTime_tiesUseUrgencyFixedAndNoDeadlineStaysLast() {
         val earlyTime = note("earlyTime", stars = 1, deadlineTime = 8 * 60, deadlineResolvedDate = day(2027, 1, 1))
         val lateTime = note("lateTime", stars = 1, deadlineTime = 9 * 60, deadlineResolvedDate = day(2027, 1, 2))
         val dateA = note("dateA", stars = 2, deadlineDate = day(2027, 1, 1), deadlineTime = 9 * 60)
@@ -133,15 +133,15 @@ class NoteRulesTest {
             SortMode.DEADLINE,
             reversed = false,
         )
-        assertEquals(listOf("earlyTime", "lateTime", "dateB", "dateA", "noneHigh", "noneLow"), ids(ascending))
+        assertEquals(listOf("earlyTime", "dateB", "dateA", "lateTime", "noneHigh", "noneLow"), ids(ascending))
 
         val descending = sortNotes(
             listOf(lateTime, earlyTime, dateA, dateB, noneHigh, noneLow),
             SortMode.DEADLINE,
             reversed = true,
         )
-        // 仅时间组和带日期组内部反向；同到期时刻仍按紧急程度高→低；无 deadline 组顺序不受方向影响。
-        assertEquals(listOf("lateTime", "earlyTime", "dateB", "dateA", "noneHigh", "noneLow"), ids(descending))
+        // 所有有 deadline 的条目统一按有效到期时刻反向；同到期时刻仍按紧急程度高→低；无 deadline 始终最后。
+        assertEquals(listOf("lateTime", "dateB", "dateA", "earlyTime", "noneHigh", "noneLow"), ids(descending))
     }
 
     @Test

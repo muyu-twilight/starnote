@@ -56,6 +56,7 @@ class HomeViewModel(private val repo: NoteRepository) : ViewModel() {
         private set
 
     private var dragStatus: NoteStatus? = null
+    private var dragInitialOrder: List<String>? = null
 
     fun currentSort(status: NoteStatus = selectedStatus): SortPreference =
         sortPrefs[status] ?: SortPreference(SortMode.CUSTOM, false)
@@ -64,6 +65,7 @@ class HomeViewModel(private val repo: NoteRepository) : ViewModel() {
         if (selectedStatus == status) return
         dragOrder = null
         dragStatus = null
+        dragInitialOrder = null
         selectedStatus = status
     }
 
@@ -123,6 +125,7 @@ class HomeViewModel(private val repo: NoteRepository) : ViewModel() {
         if (ids.isEmpty()) return false
         dragStatus = selectedStatus
         dragOrder = ids
+        dragInitialOrder = ids
         return true
     }
 
@@ -137,7 +140,14 @@ class HomeViewModel(private val repo: NoteRepository) : ViewModel() {
     fun endDrag() {
         val order = dragOrder ?: return
         val status = dragStatus ?: selectedStatus
+        val initial = dragInitialOrder
         dragStatus = null
+        dragInitialOrder = null
+        if (order == initial) {
+            // 长按但未实际改变顺序：不固化、不切换排序方式、不写库。
+            dragOrder = null
+            return
+        }
         viewModelScope.launch {
             if (order.isEmpty()) {
                 dragOrder = null
@@ -167,6 +177,7 @@ class HomeViewModel(private val repo: NoteRepository) : ViewModel() {
     fun cancelDrag() {
         dragOrder = null
         dragStatus = null
+        dragInitialOrder = null
     }
 
     fun moveToTrash(noteId: String) {
