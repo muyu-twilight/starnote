@@ -23,6 +23,7 @@ local.properties
 *.iml
 .vscode/
 *.code-workspace
+.tools/
 
 # 签名文件与密钥（私密材料不提交）
 *.jks
