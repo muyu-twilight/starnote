@@ -578,6 +578,11 @@ class EditorViewModel(
         viewModelScope.launch {
             var failed = 0
             var previousImageBlockId: String? = null
+            var afterTextBlockId: String? = null
+            val anchorSnapshot = anchor?.blockId?.let { id -> state.blocks.firstOrNull { it.id == id } }
+            val anchorIsText = anchorSnapshot?.type == BlockType.TEXT.name && anchor?.offset != null
+            val anchorOffset = anchor?.offset?.coerceIn(0, anchorSnapshot?.text?.length ?: 0) ?: 0
+            val hasTrailingText = anchorIsText && anchorSnapshot != null && anchorOffset < anchorSnapshot.text.length
             // 预分配 noteId，便于图片入库；若全部失败且未产生其它内容，不会留下记录。
             val noteId = state.noteId ?: UUID.randomUUID().toString().also { id ->
                 state = state.copy(noteId = id)
@@ -600,12 +605,53 @@ class EditorViewModel(
                         edit(updateTime = true) { s ->
                             insertImagesIntoState(s, listOf(image to blockId), anchorForThis)
                         }
-                        // 插入图片后把逻辑插入点移到这张图片之后：
-                        // 紧接着用工具栏添加文本/待办/图片时，会排在图片之后，而不是仍插在图片前面。
-                        focusedBlockId = blockId
+                        if (anchorIsText && hasTrailingText && afterTextBlockId == null) {
+                            val s = state
+                            val imgIndex = s.blocks.indexOfFirst { it.id == blockId }
+                            val next = s.blocks.getOrNull(imgIndex + 1)
+                            if (next?.type == BlockType.TEXT.name) afterTextBlockId = next.id
+                        }
                         previousImageBlockId = blockId
                     } else {
                         failed += 1
+                    }
+                }
+                if (!closed && previousImageBlockId != null) {
+                    if (anchorIsText) {
+                        // 在文本中插入图片后，把光标移到图片之后（原光标后的文本前）；
+                        // 若光标原本在文本末尾，则图片后新建一个临时空文本块并聚焦，
+                        // 使用户继续输入或从工具栏插入新模块时，内容都接在图片之后。
+                        val trailingId = afterTextBlockId
+                        if (trailingId != null) {
+                            focusedBlockId = trailingId
+                            cursorByBlock[trailingId] = 0
+                            requestFocus(trailingId)
+                        } else {
+                            val s = state
+                            val imgIndex = s.blocks.indexOfFirst { it.id == previousImageBlockId }
+                            if (imgIndex >= 0) {
+                                val newTextId = UUID.randomUUID().toString()
+                                val newText = BlockEntity(
+                                    id = newTextId,
+                                    noteId = s.noteId ?: "",
+                                    type = BlockType.TEXT.name,
+                                    position = 0,
+                                    text = "",
+                                )
+                                val insertAt = (imgIndex + 1).coerceAtMost(s.blocks.size)
+                                edit(updateTime = false) { st ->
+                                    val list = st.blocks.toMutableList()
+                                    list.add(insertAt.coerceAtMost(list.size), newText)
+                                    st.copy(blocks = list)
+                                }
+                                focusedBlockId = newTextId
+                                cursorByBlock[newTextId] = 0
+                                requestFocus(newTextId)
+                            }
+                        }
+                    } else {
+                        // 焦点原本不在文本块（或在待办/图片后）：后续工具栏插入以最后一张图片为基准。
+                        focusedBlockId = previousImageBlockId
                     }
                 }
                 if (!closed && failed > 0) {
