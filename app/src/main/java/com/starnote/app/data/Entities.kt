@@ -71,6 +71,50 @@ data class ImageEntity(
     val addedAt: Long,
 )
 
+/** 已有正式条目的未保存修改草稿（进程中断后用于恢复继续编辑）。 */
+@Entity(tableName = "edit_drafts")
+data class EditDraftEntity(
+    @PrimaryKey val baseNoteId: String,
+    val title: String,
+    val stars: Int,
+    /** NoteStatus.name */
+    val status: String,
+    val deadlineDate: Long? = null,
+    val deadlineTime: Int? = null,
+    val deadlineResolvedDate: Long? = null,
+    /** 草稿最后一次写入时间（本地秒），用于草稿列表排序。 */
+    val savedAt: Long,
+)
+
+@Entity(
+    tableName = "draft_blocks",
+    indices = [Index("baseNoteId")],
+)
+data class DraftBlockEntity(
+    @PrimaryKey val id: String,
+    val baseNoteId: String,
+    val type: String,
+    val position: Int,
+    val text: String = "",
+    val checked: Boolean = false,
+    val imageId: String? = null,
+)
+
+@Entity(
+    tableName = "draft_images",
+    indices = [Index("baseNoteId")],
+)
+data class DraftImageEntity(
+    @PrimaryKey val id: String,
+    val baseNoteId: String,
+    val originalFile: String,
+    val thumbFile: String,
+    val mime: String,
+    val width: Int,
+    val height: Int,
+    val addedAt: Long,
+)
+
 @Dao
 interface NoteDao {
     @Query("SELECT * FROM notes")
@@ -146,15 +190,71 @@ interface ImageDao {
     suspend fun deleteByNote(noteId: String)
 }
 
+@Dao
+interface EditDraftDao {
+    @Query("SELECT * FROM edit_drafts ORDER BY savedAt DESC")
+    fun observeAll(): Flow<List<EditDraftEntity>>
+
+    @Query("SELECT * FROM edit_drafts")
+    suspend fun getAll(): List<EditDraftEntity>
+
+    @Query("SELECT * FROM edit_drafts WHERE baseNoteId = :baseNoteId")
+    suspend fun getById(baseNoteId: String): EditDraftEntity?
+
+    @Upsert
+    suspend fun upsert(draft: EditDraftEntity)
+
+    @Query("DELETE FROM edit_drafts WHERE baseNoteId = :baseNoteId")
+    suspend fun deleteById(baseNoteId: String)
+
+    @Query("SELECT * FROM draft_blocks WHERE baseNoteId = :baseNoteId ORDER BY position ASC")
+    suspend fun getBlocks(baseNoteId: String): List<DraftBlockEntity>
+
+    @Query("SELECT * FROM draft_blocks")
+    suspend fun getAllBlocks(): List<DraftBlockEntity>
+
+    @Upsert
+    suspend fun upsertBlocks(blocks: List<DraftBlockEntity>)
+
+    @Query("DELETE FROM draft_blocks WHERE id IN (:ids)")
+    suspend fun deleteBlocksByIds(ids: List<String>)
+
+    @Query("DELETE FROM draft_blocks WHERE baseNoteId = :baseNoteId")
+    suspend fun deleteBlocksByNote(baseNoteId: String)
+
+    @Query("SELECT * FROM draft_images WHERE baseNoteId = :baseNoteId")
+    suspend fun getImages(baseNoteId: String): List<DraftImageEntity>
+
+    @Query("SELECT * FROM draft_images")
+    suspend fun getAllImages(): List<DraftImageEntity>
+
+    @Upsert
+    suspend fun upsertImages(images: List<DraftImageEntity>)
+
+    @Query("DELETE FROM draft_images WHERE id IN (:ids)")
+    suspend fun deleteImagesByIds(ids: List<String>)
+
+    @Query("DELETE FROM draft_images WHERE baseNoteId = :baseNoteId")
+    suspend fun deleteImagesByNote(baseNoteId: String)
+}
+
 @Database(
-    entities = [NoteEntity::class, BlockEntity::class, ImageEntity::class],
-    version = 1,
+    entities = [
+        NoteEntity::class,
+        BlockEntity::class,
+        ImageEntity::class,
+        EditDraftEntity::class,
+        DraftBlockEntity::class,
+        DraftImageEntity::class,
+    ],
+    version = 2,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun noteDao(): NoteDao
     abstract fun blockDao(): BlockDao
     abstract fun imageDao(): ImageDao
+    abstract fun editDraftDao(): EditDraftDao
 
     companion object {
         const val NAME = "starnote.db"

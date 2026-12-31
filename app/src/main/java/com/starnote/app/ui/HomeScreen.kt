@@ -70,7 +70,7 @@ fun HomeScreen(
     onOpenTrash: () -> Unit,
 ) {
     val data by vm.data.collectAsStateWithLifecycle()
-    val draft by vm.draft.collectAsStateWithLifecycle()
+    val drafts by vm.drafts.collectAsStateWithLifecycle()
     val now = rememberLocalNow()
     val dark = isSystemInDarkTheme()
     val list = vm.displayedNotes(data)
@@ -122,8 +122,8 @@ fun HomeScreen(
         floatingActionButton = {
             FloatingActionButton(
                 onClick = {
-                    val d = draft
-                    if (d != null) onOpenNote(d.id) else onNewNote()
+                    val newDraft = drafts.firstOrNull { it.isNew }
+                    if (newDraft != null) onOpenNote(newDraft.noteId) else onNewNote()
                 },
             ) {
                 Icon(Icons.Filled.Add, contentDescription = "新建备忘录")
@@ -145,12 +145,12 @@ fun HomeScreen(
                 }
             }
 
-            if (draft != null) {
+            drafts.forEach { item ->
                 Card(
-                    onClick = { onOpenNote(draft!!.id) },
+                    onClick = { onOpenNote(item.noteId) },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
                     shape = RoundedCornerShape(12.dp),
                     colors = CardDefaults.cardColors(
                         containerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -158,7 +158,11 @@ fun HomeScreen(
                     ),
                 ) {
                     Text(
-                        text = "有未完成的草稿，点击继续编辑",
+                        text = if (item.isNew) {
+                            "有未完成的草稿，点击继续编辑"
+                        } else {
+                            "有未保存的草稿，点击继续编辑：${item.title.ifBlank { "无标题" }}"
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                     )

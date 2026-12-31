@@ -86,6 +86,54 @@ class EditorViewModel(
             _messages.tryEmit("备忘录不存在或已被删除")
             return
         }
+        if (!note.isDraft) {
+            val draft = repo.getEditDraft(noteId)
+            if (draft != null) {
+                // 进程中断前对正式条目的未保存修改：从草稿表恢复，继续编辑。
+                val draftBlocks = repo.getEditDraftBlocks(noteId).map { block ->
+                    BlockEntity(
+                        id = block.id,
+                        noteId = noteId,
+                        type = block.type,
+                        position = block.position,
+                        text = block.text,
+                        checked = block.checked,
+                        imageId = block.imageId,
+                    )
+                }
+                val draftImages = repo.getEditDraftImages(noteId).map { image ->
+                    ImageEntity(
+                        id = image.id,
+                        noteId = noteId,
+                        originalFile = image.originalFile,
+                        thumbFile = image.thumbFile,
+                        mime = image.mime,
+                        width = image.width,
+                        height = image.height,
+                        addedAt = image.addedAt,
+                    )
+                }.associateBy { it.id }
+                state = EditorUiState(
+                    loading = false,
+                    noteId = note.id,
+                    title = draft.title,
+                    stars = draft.stars,
+                    status = runCatching { NoteStatus.valueOf(draft.status) }.getOrDefault(NoteStatus.TODO),
+                    deadline = DeadlineFields(
+                        deadlineDate = draft.deadlineDate,
+                        deadlineTime = draft.deadlineTime,
+                        deadlineResolvedDate = draft.deadlineResolvedDate,
+                    ),
+                    createdAt = note.createdAt,
+                    updatedAt = note.updatedAt,
+                    blocks = draftBlocks,
+                    images = draftImages,
+                    isDraft = false,
+                    dirty = true,
+                )
+                return
+            }
+        }
         val blocks = repo.getBlocks(noteId)
         val images = repo.getImages(noteId).associateBy { it.id }
         state = EditorUiState(
@@ -109,7 +157,7 @@ class EditorViewModel(
     /**
      * 所有“实际修改”的统一入口：
      * - 未保存状态视为草稿：新建草稿（isDraft=true）每次实际改动自动落库为草稿；
-     * - 正式条目（isDraft=false）的修改只保留在内存并标记 dirty，直到点击“保存”才写入数据库；
+     * - 正式条目（isDraft=false）的修改自动持久化为编辑草稿（独立草稿表），直到点击“保存”才写入正式条目；
      * - 新建页首次产生可保存内容时记录创建时间与最后修改时间（同一时刻），生成 noteId 并持久化草稿；
      * - 仅增加临时空文本块等不算实际修改的操作传入 updateTime=false。
      */
@@ -139,9 +187,11 @@ class EditorViewModel(
         )
         state = next
         if (changed) contentRevision += 1
-        // 只有草稿自动落库；正式条目等待“保存”按钮。
+        // 新建草稿自动落库；已有条目的修改自动写入编辑草稿表；正式条目等待“保存”按钮才提交。
         if (next.isDraft && changed && next.noteId != null && next.createdAt != null) {
             schedulePersist()
+        } else if (!next.isDraft && changed && next.noteId != null && next.createdAt != null) {
+            scheduleEditDraftPersist()
         }
     }
 
@@ -172,6 +222,32 @@ class EditorViewModel(
             images = s.images.values.toList(),
             isDraft = s.isDraft,
             formalize = formalize,
+        )
+    }
+
+    /** 把已有正式条目的未保存修改写入独立编辑草稿表（不改动正式条目）。 */
+    private fun scheduleEditDraftPersist() {
+        viewModelScope.launch {
+            saveMutex.withLock {
+                if (closed) return@withLock
+                val s = state
+                if (s.isDraft || !s.dirty || s.noteId == null || s.createdAt == null) return@withLock
+                persistEditDraftLocked(s)
+            }
+        }
+    }
+
+    private suspend fun persistEditDraftLocked(s: EditorUiState) {
+        val id = s.noteId ?: return
+        repo.saveEditDraft(
+            baseNoteId = id,
+            title = s.title,
+            stars = s.stars,
+            status = s.status,
+            deadline = s.deadline,
+            blocks = s.blocks.filterNot { isBlankTextBlock(it) },
+            images = s.images.values.toList(),
+            savedAt = LocalClock.nowSeconds(),
         )
     }
 
@@ -235,6 +311,8 @@ class EditorViewModel(
                     val cleanedBlocks = before.blocks.filterNot { isBlankTextBlock(it) }
                     val toSave = before.copy(blocks = cleanedBlocks, updatedAt = now)
                     persistSnapshotLocked(toSave, formalize = before.isDraft)
+                    // 正式条目已写入，草稿中的图片与正文已合并进正式条目，清理草稿记录即可。
+                    if (before.noteId != null) repo.clearEditDraft(before.noteId)
                     val editedDuringSave = contentRevision != revBefore
                     val latest = state
                     state = if (!editedDuringSave) {
@@ -247,6 +325,10 @@ class EditorViewModel(
                     } else {
                         // 保存期间还有更新的编辑：本次已保存旧快照，新编辑仍保持未保存。
                         latest.copy(updatedAt = now, isDraft = false, dirty = true)
+                    }
+                    if (editedDuringSave) {
+                        // 保存期间产生的新编辑继续写入独立草稿，避免进程中断时丢失。
+                        scheduleEditDraftPersist()
                     }
                     _messages.tryEmit("已保存")
                 }
@@ -264,7 +346,7 @@ class EditorViewModel(
     /**
      * 返回时选择“不保存”：
      * - 新建草稿彻底丢弃（含图片）；
-     * - 正式条目丢弃内存中的未保存修改，并清理本次新导入但尚未入库的图片文件。
+     * - 正式条目丢弃未保存的编辑草稿，并清理本次新导入但尚未入库的图片文件。
      */
     fun discardAndExit(onExit: () -> Unit) {
         viewModelScope.launch {
@@ -274,6 +356,8 @@ class EditorViewModel(
                 val s = state
                 if (s.isDraft && s.noteId != null && s.createdAt != null) {
                     repo.deleteNoteCompletely(s.noteId)
+                } else if (!s.isDraft && s.noteId != null) {
+                    repo.deleteEditDraft(s.noteId)
                 }
                 for (image in s.images.values) {
                     if (repo.getImage(image.id) == null) {
@@ -300,6 +384,7 @@ class EditorViewModel(
                     if (s.isDraft) {
                         repo.deleteNoteCompletely(s.noteId)
                     } else {
+                        repo.deleteEditDraft(s.noteId)
                         repo.moveToTrash(s.noteId)
                     }
                 }

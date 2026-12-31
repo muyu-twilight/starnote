@@ -4,9 +4,11 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.net.Uri
+import androidx.room.migration.Migration
 import androidx.room.Room
 import androidx.room.withTransaction
 import androidx.core.content.edit
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.starnote.app.model.BlockType
 import com.starnote.app.model.DeadlineFields
 import com.starnote.app.model.LocalClock
@@ -65,11 +67,12 @@ class NoteRepository(context: Context) {
         appContext,
         AppDatabase::class.java,
         AppDatabase.NAME,
-    ).build()
+    ).addMigrations(MIGRATION_1_2).build()
 
     private val noteDao = db.noteDao()
     private val blockDao = db.blockDao()
     private val imageDao = db.imageDao()
+    private val editDraftDao = db.editDraftDao()
 
     private val writeMutex = Mutex()
 
@@ -81,12 +84,16 @@ class NoteRepository(context: Context) {
     fun observeNotes(): Flow<List<NoteEntity>> = noteDao.observeAll()
     fun observeBlocks(): Flow<List<BlockEntity>> = blockDao.observeAll()
     fun observeDraft(): Flow<NoteEntity?> = noteDao.observeDraft()
+    fun observeEditDrafts(): Flow<List<EditDraftEntity>> = editDraftDao.observeAll()
     fun observeBlocksOf(noteId: String): Flow<List<BlockEntity>> = blockDao.observeByNote(noteId)
 
     suspend fun getNote(id: String): NoteEntity? = noteDao.getById(id)
     suspend fun getBlocks(noteId: String): List<BlockEntity> = blockDao.getByNote(noteId)
     suspend fun getImages(noteId: String): List<ImageEntity> = imageDao.getByNote(noteId)
     suspend fun getImage(id: String): ImageEntity? = imageDao.getById(id)
+    suspend fun getEditDraft(baseNoteId: String): EditDraftEntity? = editDraftDao.getById(baseNoteId)
+    suspend fun getEditDraftBlocks(baseNoteId: String): List<DraftBlockEntity> = editDraftDao.getBlocks(baseNoteId)
+    suspend fun getEditDraftImages(baseNoteId: String): List<DraftImageEntity> = editDraftDao.getImages(baseNoteId)
 
     fun originalFile(image: ImageEntity): File = File(imagesDir, image.originalFile)
     fun thumbFile(image: ImageEntity): File = File(thumbsDir, image.thumbFile)
@@ -168,16 +175,132 @@ class NoteRepository(context: Context) {
         merged
     }
 
-    /** 彻底删除条目及其全部块、图片记录、原图与缩略图。用于丢弃新建草稿和回收站永久删除。 */
-    suspend fun deleteNoteCompletely(noteId: String) {
+    // ---------- 已有正式条目的未保存草稿 ----------
+
+    /**
+     * 保存已有正式条目的未保存草稿（只写草稿表与私有图片，不改动正式条目）。
+     * 草稿块/图片使用独立表，即使 id 与正式条目相同也不会互相覆盖。
+     */
+    suspend fun saveEditDraft(
+        baseNoteId: String,
+        title: String,
+        stars: Int,
+        status: NoteStatus,
+        deadline: DeadlineFields,
+        blocks: List<BlockEntity>,
+        images: List<ImageEntity>,
+        savedAt: Long = LocalClock.nowSeconds(),
+    ) {
         writeMutex.withLock {
-            val images = imageDao.getByNote(noteId)
-            db.withTransaction {
-                blockDao.deleteByNote(noteId)
-                imageDao.deleteByNote(noteId)
-                noteDao.deleteById(noteId)
+            val base = noteDao.getById(baseNoteId) ?: return@withLock
+            if (base.deletedAt != null || base.isDraft) return@withLock
+            val orderedDraftBlocks = blocks.mapIndexed { index, block ->
+                DraftBlockEntity(
+                    id = block.id,
+                    baseNoteId = baseNoteId,
+                    type = block.type,
+                    position = index,
+                    text = block.text,
+                    checked = block.checked,
+                    imageId = block.imageId,
+                )
             }
-            images.forEach { deleteImageFiles(it) }
+            val draftImages = images.map { image ->
+                DraftImageEntity(
+                    id = image.id,
+                    baseNoteId = baseNoteId,
+                    originalFile = image.originalFile,
+                    thumbFile = image.thumbFile,
+                    mime = image.mime,
+                    width = image.width,
+                    height = image.height,
+                    addedAt = image.addedAt,
+                )
+            }
+            val referencedImageIds = orderedDraftBlocks
+                .filter { it.type == BlockType.IMAGE.name }
+                .mapNotNull { it.imageId }
+                .toSet()
+            db.withTransaction {
+                editDraftDao.upsert(
+                    EditDraftEntity(
+                        baseNoteId = baseNoteId,
+                        title = title,
+                        stars = stars.coerceIn(0, 5),
+                        status = status.name,
+                        deadlineDate = deadline.deadlineDate,
+                        deadlineTime = deadline.deadlineTime,
+                        deadlineResolvedDate = deadline.deadlineResolvedDate,
+                        savedAt = savedAt,
+                    )
+                )
+                val oldBlocks = editDraftDao.getBlocks(baseNoteId)
+                val newIds = orderedDraftBlocks.map { it.id }.toSet()
+                val removedBlocks = oldBlocks.map { it.id }.filter { it !in newIds }
+                if (removedBlocks.isNotEmpty()) editDraftDao.deleteBlocksByIds(removedBlocks)
+                if (orderedDraftBlocks.isNotEmpty()) editDraftDao.upsertBlocks(orderedDraftBlocks)
+                if (draftImages.isNotEmpty()) editDraftDao.upsertImages(draftImages)
+            }
+            val oldDraftImages = editDraftDao.getImages(baseNoteId)
+            for (image in oldDraftImages) {
+                if (image.id !in referencedImageIds) {
+                    editDraftDao.deleteImagesByIds(listOf(image.id))
+                    // 仅清理正式条目中不存在的新图片文件；原有图片的正式副本继续保留。
+                    if (imageDao.getById(image.id) == null) deleteImageFiles(image)
+                }
+            }
+        }
+    }
+
+    /** 丢弃已有条目的草稿：删除草稿表与本次新导入、正式条目中不存在的图片文件。 */
+    suspend fun deleteEditDraft(baseNoteId: String) {
+        writeMutex.withLock { deleteEditDraftLocked(baseNoteId) }
+    }
+
+    private suspend fun deleteEditDraftLocked(baseNoteId: String) {
+        val draftImages = editDraftDao.getImages(baseNoteId)
+        db.withTransaction {
+            editDraftDao.deleteBlocksByNote(baseNoteId)
+            editDraftDao.deleteImagesByNote(baseNoteId)
+            editDraftDao.deleteById(baseNoteId)
+        }
+        draftImages.forEach { image ->
+            if (imageDao.getById(image.id) == null) deleteImageFiles(image)
+        }
+    }
+
+    /** 正式保存成功后删除草稿记录；草稿中的图片已转给正式条目，不能删除文件。 */
+    suspend fun clearEditDraft(baseNoteId: String) {
+        writeMutex.withLock {
+            db.withTransaction {
+                editDraftDao.deleteBlocksByNote(baseNoteId)
+                editDraftDao.deleteImagesByNote(baseNoteId)
+                editDraftDao.deleteById(baseNoteId)
+            }
+        }
+    }
+
+    /** 彻底删除条目及其全部块、图片记录、原图与缩略图。用于丢弃新建草稿、回收站永久删除与清空回收站。 */
+    suspend fun deleteNoteCompletely(noteId: String) {
+        writeMutex.withLock { deleteNoteCompletelyLocked(noteId) }
+    }
+
+    private suspend fun deleteNoteCompletelyLocked(noteId: String) {
+        deleteEditDraftLocked(noteId)
+        val images = imageDao.getByNote(noteId)
+        db.withTransaction {
+            blockDao.deleteByNote(noteId)
+            imageDao.deleteByNote(noteId)
+            noteDao.deleteById(noteId)
+        }
+        images.forEach { deleteImageFiles(it) }
+    }
+
+    /** 清空回收站：永久删除所有已删除条目及其图片、缩略图；不影响正常条目与草稿。 */
+    suspend fun emptyTrash() {
+        writeMutex.withLock {
+            val trashed = noteDao.getAll().filter { it.deletedAt != null }
+            trashed.forEach { note -> deleteNoteCompletelyLocked(note.id) }
         }
     }
 
@@ -186,6 +309,8 @@ class NoteRepository(context: Context) {
         writeMutex.withLock {
             val note = noteDao.getById(noteId) ?: return@withLock
             if (note.deletedAt != null) return@withLock
+            // 删除整条备忘录时，未保存的编辑草稿一并丢弃。
+            deleteEditDraftLocked(noteId)
             val seq = (noteDao.maxDeleteSeq() ?: 0L) + 1L
             noteDao.upsert(
                 note.copy(
@@ -234,8 +359,16 @@ class NoteRepository(context: Context) {
     }
 
     private fun deleteImageFiles(image: ImageEntity) {
-        runCatching { originalFile(image).delete() }
-        runCatching { thumbFile(image).delete() }
+        deleteImageFiles(image.originalFile, image.thumbFile)
+    }
+
+    private fun deleteImageFiles(image: DraftImageEntity) {
+        deleteImageFiles(image.originalFile, image.thumbFile)
+    }
+
+    private fun deleteImageFiles(originalFile: String, thumbFile: String) {
+        runCatching { File(imagesDir, originalFile).delete() }
+        runCatching { File(thumbsDir, thumbFile).delete() }
     }
 
     /** 丢弃一张尚未挂到任何正文块上的已导入图片（例如编辑页退出后导入才完成）。 */
@@ -247,7 +380,9 @@ class NoteRepository(context: Context) {
     suspend fun cleanupOrphans() {
         writeMutex.withLock {
             runCatching {
-                val noteIds = noteDao.getAll().map { it.id }.toSet()
+                val notes = noteDao.getAll()
+                val noteById = notes.associateBy { it.id }
+                val noteIds = noteById.keys
                 val blocks = blockDao.getAll()
                 val orphanBlocks = blocks.filter { it.noteId !in noteIds }
                 if (orphanBlocks.isNotEmpty()) blockDao.deleteByIds(orphanBlocks.map { it.id })
@@ -266,6 +401,43 @@ class NoteRepository(context: Context) {
                         keepThumb += image.thumbFile
                     }
                 }
+                // 草稿：只保留“正式条目仍存在且未进回收站”的草稿；其它草稿清掉。
+                val drafts = editDraftDao.getAll()
+                val validDraftNoteIds = HashSet<String>()
+                val allDraftImages = editDraftDao.getAllImages()
+                for (draft in drafts) {
+                    val base = noteById[draft.baseNoteId]
+                    if (base == null || base.deletedAt != null || base.isDraft) {
+                        editDraftDao.deleteBlocksByNote(draft.baseNoteId)
+                        editDraftDao.deleteImagesByNote(draft.baseNoteId)
+                        editDraftDao.deleteById(draft.baseNoteId)
+                        allDraftImages.filter { it.baseNoteId == draft.baseNoteId }.forEach { image ->
+                            if (imageDao.getById(image.id) == null) deleteImageFiles(image)
+                        }
+                    } else {
+                        validDraftNoteIds += draft.baseNoteId
+                    }
+                }
+                val orphanDraftBlocks = editDraftDao.getAllBlocks()
+                    .filter { it.baseNoteId !in validDraftNoteIds }
+                if (orphanDraftBlocks.isNotEmpty()) {
+                    editDraftDao.deleteBlocksByIds(orphanDraftBlocks.map { it.id })
+                }
+                val orphanDraftImages = editDraftDao.getAllImages()
+                    .filter { it.baseNoteId !in validDraftNoteIds }
+                if (orphanDraftImages.isNotEmpty()) {
+                    editDraftDao.deleteImagesByIds(orphanDraftImages.map { it.id })
+                    orphanDraftImages.forEach { image ->
+                        if (imageDao.getById(image.id) == null) deleteImageFiles(image)
+                    }
+                }
+                // 有效草稿引用的图片文件（含本次新导入、正式条目中还没有的图片）必须保留。
+                editDraftDao.getAllImages()
+                    .filter { it.baseNoteId in validDraftNoteIds }
+                    .forEach { image ->
+                        keepOriginal += image.originalFile
+                        keepThumb += image.thumbFile
+                    }
                 // 只清理启动前已存在超过 5 分钟的孤儿文件，避免与正在进行的图片导入竞争。
                 val cutoff = System.currentTimeMillis() - 5 * 60 * 1000L
                 imagesDir.listFiles()?.forEach { file ->
@@ -394,6 +566,37 @@ class NoteRepository(context: Context) {
     }
 
     companion object {
+        /** v2 增加已有正式条目的未保存编辑草稿表；不破坏 v1 已有数据。 */
+        private val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `edit_drafts` (" +
+                        "`baseNoteId` TEXT NOT NULL, `title` TEXT NOT NULL, `stars` INTEGER NOT NULL, " +
+                        "`status` TEXT NOT NULL, `deadlineDate` INTEGER, `deadlineTime` INTEGER, " +
+                        "`deadlineResolvedDate` INTEGER, `savedAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`baseNoteId`))"
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `draft_blocks` (" +
+                        "`id` TEXT NOT NULL, `baseNoteId` TEXT NOT NULL, `type` TEXT NOT NULL, " +
+                        "`position` INTEGER NOT NULL, `text` TEXT NOT NULL, `checked` INTEGER NOT NULL, " +
+                        "`imageId` TEXT, PRIMARY KEY(`id`))"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_draft_blocks_baseNoteId` ON `draft_blocks` (`baseNoteId`)"
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `draft_images` (" +
+                        "`id` TEXT NOT NULL, `baseNoteId` TEXT NOT NULL, `originalFile` TEXT NOT NULL, " +
+                        "`thumbFile` TEXT NOT NULL, `mime` TEXT NOT NULL, `width` INTEGER NOT NULL, " +
+                        "`height` INTEGER NOT NULL, `addedAt` INTEGER NOT NULL, PRIMARY KEY(`id`))"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_draft_images_baseNoteId` ON `draft_images` (`baseNoteId`)"
+                )
+            }
+        }
+
         private const val THUMB_MAX_SIDE = 512
         private val ALLOWED_MIMES = mapOf(
             "image/jpeg" to "jpg",

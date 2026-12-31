@@ -3,8 +3,12 @@ package com.starnote.app.ui
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
@@ -23,6 +27,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -38,6 +43,7 @@ fun TrashScreen(
     val data by vm.data.collectAsStateWithLifecycle()
     val list = trashedNotes(data.notes, vm.trashReversed)
     var pendingDelete by remember { mutableStateOf<NoteEntity?>(null) }
+    var showEmptyDialog by remember { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
@@ -64,12 +70,26 @@ fun TrashScreen(
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            Text(
-                text = "默认最近删除在前；再次点击“删除时间”可切换为最早删除在前。回收站不自动清理。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "默认最近删除在前；再次点击“删除时间”可切换为最早删除在前。回收站不自动清理。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                TextButton(
+                    onClick = { showEmptyDialog = true },
+                    enabled = list.isNotEmpty(),
+                ) {
+                    Text("清空回收站")
+                }
+            }
             if (list.isEmpty()) {
                 EmptyHint(text = "回收站为空", modifier = Modifier.padding(top = 80.dp))
             } else {
@@ -106,6 +126,27 @@ fun TrashScreen(
             },
             dismissButton = {
                 TextButton(onClick = { pendingDelete = null }) { Text("取消") }
+            },
+        )
+    }
+
+    if (showEmptyDialog) {
+        AlertDialog(
+            onDismissRequest = { showEmptyDialog = false },
+            title = { Text("清空回收站？") },
+            text = {
+                Text("将永久删除回收站中的全部 ${list.size} 条备忘录及其图片和缩略图，此操作不可恢复。")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showEmptyDialog = false
+                        vm.emptyTrash()
+                    },
+                ) { Text("清空", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEmptyDialog = false }) { Text("取消") }
             },
         )
     }

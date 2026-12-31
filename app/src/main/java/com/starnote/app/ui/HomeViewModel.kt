@@ -27,12 +27,26 @@ class HomeViewModel(private val repo: NoteRepository) : ViewModel() {
         val blocks: List<BlockEntity> = emptyList(),
     )
 
+    data class DraftItem(
+        val noteId: String,
+        val title: String,
+        val isNew: Boolean,
+    )
+
     val data: StateFlow<HomeData> = combine(repo.observeNotes(), repo.observeBlocks()) { notes, blocks ->
         HomeData(notes, blocks)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), HomeData())
 
-    val draft: StateFlow<NoteEntity?> = repo.observeDraft()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+    /** 首页草稿入口：未保存的新建草稿 + 已有条目的未保存修改草稿。 */
+    val drafts: StateFlow<List<DraftItem>> = combine(
+        repo.observeDraft(),
+        repo.observeEditDrafts(),
+    ) { newDraft, editDrafts ->
+        buildList {
+            if (newDraft != null) add(DraftItem(newDraft.id, newDraft.title, isNew = true))
+            editDrafts.forEach { add(DraftItem(it.baseNoteId, it.title, isNew = false)) }
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     var selectedStatus by mutableStateOf(NoteStatus.TODO)
         private set
@@ -190,5 +204,9 @@ class HomeViewModel(private val repo: NoteRepository) : ViewModel() {
 
     fun permanentDelete(noteId: String) {
         viewModelScope.launch { repo.deleteNoteCompletely(noteId) }
+    }
+
+    fun emptyTrash() {
+        viewModelScope.launch { repo.emptyTrash() }
     }
 }
